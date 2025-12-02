@@ -47,6 +47,7 @@ namespace testOS.Exec
             // 0x01 = print char
             // 0x02 = print string until 0x00
             // 0xFF = exit
+            // 0xF4 = NOOP (yo alt F4)
             //
 
             int ip = 0;
@@ -67,6 +68,8 @@ namespace testOS.Exec
 
                     case 0xFF:
                         return true;
+                    case 0xF4:
+                        break;
 
                     default:
                         throw new Exception($"Unknown opcode: {op:X2}");
