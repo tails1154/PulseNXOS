@@ -4,41 +4,29 @@ using System.Text;
 using Sys = Cosmos.System;
 using Cosmos.HAL.BlockDevice;
 using testOS.FileSystem;
+
 namespace testOS
 {
     public class Kernel : Cosmos.System.Kernel
     {
-        private BadFS2 badfs;
+        private BadFS3 fs;
         private BlockDevice disk;
 
         protected override void BeforeRun()
         {
             Console.WriteLine("[ OK ] Boot");
-            if (BlockDevice.Devices.Count == 0)
-            {
-                Console.WriteLine("[ERR] no disks");
-                return;
-            }
-
+            if (BlockDevice.Devices.Count == 0) { Console.WriteLine("[ERR] no disks"); return; }
             disk = BlockDevice.Devices[0];
-            badfs = new BadFS2(disk);
-
-            if (badfs.Detect())
-            {
-                Console.WriteLine("[ OK ] BadFS2 detected");
-            }
-            else
-            {
-                Console.WriteLine("[ WARN ] No BadFS2. Type 'format' to create.");
-            }
+            fs = new BadFS3(disk);
+            if (fs.Detect()) Console.WriteLine("[ OK ] BadFS3 detected");
+            else Console.WriteLine("[ WARN ] No BadFS3 present. Type 'format' to create.");
         }
 
         protected override void Run()
         {
             Console.Write("GoTailsOS> ");
-            string line = Console.ReadLine();
+            var line = Console.ReadLine();
             if (string.IsNullOrEmpty(line)) return;
-
             var parts = line.Split(' ', 2);
             var cmd = parts[0];
 
@@ -47,39 +35,46 @@ namespace testOS
                 switch (cmd)
                 {
                     case "format":
-                        badfs.Format();
-                        Console.WriteLine("Formatted BadFS2.");
+                        fs.Format();
+                        Console.WriteLine("Formatted BadFS3.");
+                        break;
+
+                    case "mkdir":
+                        if (parts.Length < 2) { Console.WriteLine("usage: mkdir \\a\\b"); break; }
+                        fs.CreateDirectory(parts[1]);
+                        Console.WriteLine("ok");
                         break;
 
                     case "ls":
-                        var list = badfs.ListFiles();
-                        if (list.Length == 0) Console.WriteLine("[empty]");
-                        else foreach (var f in list) Console.WriteLine(f);
+                        var target = parts.Length > 1 ? parts[1] : "\\";
+                        var listing = fs.ListDirectory(target);
+                        if (listing.Length == 0) Console.WriteLine("[empty]");
+                        else foreach (var l in listing) Console.WriteLine(l);
                         break;
 
                     case "write":
-                        if (parts.Length < 2) { Console.WriteLine("usage: write name"); break; }
-                        string name = parts[1];
+                        if (parts.Length < 2) { Console.WriteLine("usage: write \\dir\\file.txt"); break; }
                         Console.WriteLine("Enter text:");
-                        string t = Console.ReadLine();
-                        badfs.WriteFile(name, Encoding.UTF8.GetBytes(t));
-                        Console.WriteLine("OK");
+                        var t = Console.ReadLine();
+                        fs.WriteFile(parts[1], Encoding.UTF8.GetBytes(t));
+                        Console.WriteLine("ok");
                         break;
 
                     case "read":
-                        if (parts.Length < 2) { Console.WriteLine("usage: read name"); break; }
-                        var data = badfs.ReadFile(parts[1]);
+                        if (parts.Length < 2) { Console.WriteLine("usage: read \\dir\\file.txt"); break; }
+                        var data = fs.ReadFile(parts[1]);
                         Console.WriteLine(Encoding.UTF8.GetString(data));
                         break;
 
                     case "rm":
-                        if (parts.Length < 2) { Console.WriteLine("usage: rm name"); break; }
-                        badfs.DeleteFile(parts[1]);
-                        Console.WriteLine("deleted");
+                    case "rmdir":
+                        if (parts.Length < 2) { Console.WriteLine("usage: rm \\path"); break; }
+                        fs.Delete(parts[1]);
+                        Console.WriteLine("ok");
                         break;
 
                     default:
-                        Console.WriteLine("commands: format ls write <name> read <name> rm <name>");
+                        Console.WriteLine("commands: format mkdir ls write read rm");
                         break;
                 }
             }
