@@ -1,23 +1,11 @@
+// BadFS3 rewritten implementation (API-compatible)
 using System;
 using System.Text;
+using System.Collections.Generic;
 using Cosmos.HAL.BlockDevice;
 
 namespace testOS.FileSystem
 {
-    // BadFS3: tiny hierarchical FS with directory entries and a small FAT.
-    // Layout:
-    //  block 0 = header
-    //  block 1 = directory table (8 entries, 64 bytes each)
-    //  block 2 = FAT (128 entries, 4 bytes each)
-    //  block 3.. = data region (DATA_START_LBA)
-    //
-    // Directory entry layout (64 bytes):
-    //  0..31   : name (ASCII, null-padded, up to 31 chars)
-    //  32..35  : parent index (uint) -- index into directory table (0 is root)
-    //  36      : isDirectory (byte: 1 = dir, 0 = file)
-    //  37..40  : start block (uint) -- index into FAT (relative)
-    //  41..44  : size (uint) -- for files
-    //  45..63  : reserved
     public class BadFS3
     {
         private BlockDevice device;
@@ -31,389 +19,344 @@ namespace testOS.FileSystem
         private const ulong DATA_START_LBA = 3;
 
         private const int DIR_ENTRY_SIZE = 64;
-        private const int DIR_ENTRIES_PER_BLOCK = 8; // 512 / 64
+        private const int DIR_ENTRIES_PER_BLOCK = 8;
         private const int NAME_MAX = 31;
+        private const int FAT_ENTRIES_PER_BLOCK = 128;
 
-        private const int FAT_ENTRIES_PER_BLOCK = 128; // 512 / 4
+        public BadFS3(BlockDevice dev) => device = dev;
 
-        public BadFS3(BlockDevice dev)
-        {
-            device = dev;
-        }
-
-        // format disk: create header, clear dir table and fat, create root dir entry (index 0)
         public void Format()
         {
             var header = device.NewBlockArray(1);
             Array.Clear(header, 0, header.Length);
-            Array.Copy(Encoding.ASCII.GetBytes(MAGIC), 0, header, 0, MAGIC.Length);
-            header[6] = 0x03; header[7] = 0x00; // version 3
+            Encoding.ASCII.GetBytes(MAGIC).CopyTo(header, 0);
+            header[6] = 0x03; header[7] = 0x00;
             BitConverter.GetBytes((uint)DIR_ENTRIES_PER_BLOCK).CopyTo(header, 8);
             BitConverter.GetBytes((uint)FAT_ENTRIES_PER_BLOCK).CopyTo(header, 12);
             BitConverter.GetBytes((uint)DATA_START_LBA).CopyTo(header, 16);
             device.WriteBlock(HEADER_LBA, 1, ref header);
 
-            // clear directory block
             var dir = device.NewBlockArray(1);
             Array.Clear(dir, 0, dir.Length);
-
-            // create root entry at index 0
-            WriteDirEntryRaw(dir, 0, "\\", 0, true, 0, 0);
+            // root entry stored at index 0
+            WriteDir(dir, 0, "/", 0, true, 0, 0);
             device.WriteBlock(DIR_LBA, 1, ref dir);
 
-            // clear FAT (mark free)
-            var fatBlock = device.NewBlockArray(1);
-            for (int i = 0; i < FAT_ENTRIES_PER_BLOCK; i++)
-                BitConverter.GetBytes((uint)FAT_FREE).CopyTo(fatBlock, i * 4);
-            device.WriteBlock(FAT_LBA, 1, ref fatBlock);
+            var fat = device.NewBlockArray(1);
+            for (int i = 0; i < FAT_ENTRIES_PER_BLOCK; i++) BitConverter.GetBytes(FAT_FREE).CopyTo(fat, i * 4);
+            device.WriteBlock(FAT_LBA, 1, ref fat);
         }
 
         public bool Detect()
         {
-            var header = device.NewBlockArray(1);
-            device.ReadBlock(HEADER_LBA, 1, ref header);
-            var magic = Encoding.ASCII.GetString(header, 0, MAGIC.Length);
-            return magic == MAGIC;
+            var hdr = device.NewBlockArray(1);
+            device.ReadBlock(HEADER_LBA, 1, ref hdr);
+            return Encoding.ASCII.GetString(hdr, 0, MAGIC.Length) == MAGIC;
         }
 
-        // mkdir: creates directory at path (path must start with '\')
         public void CreateDirectory(string path)
         {
-            var (parentIdx, name) = ResolveParent(path);
+            var (parent, name) = ResolveParent(path);
             if (name == null) throw new Exception("Invalid path");
 
-            var dirBlock = device.NewBlockArray(1);
-            device.ReadBlock(DIR_LBA, 1, ref dirBlock);
+            var dir = LoadDir();
+            if (FindUnder(dir, parent, name) >= 0) throw new Exception("Already exists");
 
-            // ensure name not exists under parent
-            for (int i = 0; i < DIR_ENTRIES_PER_BLOCK; i++)
-            {
-                int baseOff = i * DIR_ENTRY_SIZE;
-                uint pIdx = BitConverter.ToUInt32(dirBlock, baseOff + 32);
-                if (pIdx != (uint)parentIdx) continue;
-                string curName = ReadName(dirBlock, baseOff);
-                if (curName == name) throw new Exception("Already exists");
-            }
-
-            int free = FindFreeDirIndex(dirBlock);
+            int free = FindFreeDir(dir);
             if (free < 0) throw new Exception("Directory table full");
 
-            WriteDirEntryRaw(dirBlock, free, name, (uint)parentIdx, true, 0, 0);
-            device.WriteBlock(DIR_LBA, 1, ref dirBlock);
+            WriteDir(dir, free, name, (uint)parent, true, 0, 0);
+            SaveDir(dir);
         }
 
-        // ls: list entries in directory (path defaults to "\")
-        public string[] ListDirectory(string path = "\\")
+        public string[] ListDirectory(string path = "/")
         {
-            int idx = ResolvePathToIndex(path);
+            int idx = ResolvePath(path);
             if (idx < 0) throw new Exception("Not found");
 
-            var dirBlock = device.NewBlockArray(1);
-            device.ReadBlock(DIR_LBA, 1, ref dirBlock);
-
-            var names = new System.Collections.Generic.List<string>();
+            var dir = LoadDir();
+            var list = new List<string>();
             for (int i = 0; i < DIR_ENTRIES_PER_BLOCK; i++)
             {
-                int baseOff = i * DIR_ENTRY_SIZE;
-                uint pIdx = BitConverter.ToUInt32(dirBlock, baseOff + 32);
-                if (pIdx != (uint)idx) continue;
-                string name = ReadName(dirBlock, baseOff);
+                int off = i * DIR_ENTRY_SIZE;
+                if (ReadUInt(dir, off + 32) != (uint)idx) continue;
+                string name = ReadName(dir, off);
                 if (string.IsNullOrEmpty(name)) continue;
-                byte isDir = dirBlock[baseOff + 36];
-                names.Add((isDir == 1 ? "<DIR> " : "      ") + name);
+                list.Add((dir[off + 36] == 1 ? "<DIR> " : "      ") + name);
             }
-            return names.ToArray();
+            return list.ToArray();
         }
 
-        // write file at path (overwrite if exists). path contains directory + filename.
         public void WriteFile(string path, byte[] data)
         {
-            if (data == null) data = new byte[0];
-            var (parentIdx, name) = ResolveParent(path);
+            data ??= Array.Empty<byte>();
+            var (parent, name) = ResolveParent(path);
             if (name == null) throw new Exception("Invalid path");
 
-            var dirBlock = device.NewBlockArray(1);
-            device.ReadBlock(DIR_LBA, 1, ref dirBlock);
+            var dir = LoadDir();
+            var fat = LoadFat();
 
-            var fatBlock = device.NewBlockArray(1);
-            device.ReadBlock(FAT_LBA, 1, ref fatBlock);
-            uint[] fat = ReadFat(fatBlock);
+            int existing = FindUnder(dir, parent, name);
+            if (existing >= 0 && dir[existing * DIR_ENTRY_SIZE + 36] == 1)
+                throw new Exception("Is a directory");
 
-            int existing = FindEntryIndexUnderParent(dirBlock, parentIdx, name);
             if (existing >= 0)
             {
-                // if directory, fail
-                if (dirBlock[existing * DIR_ENTRY_SIZE + 36] == 1) throw new Exception("Is a directory");
-                // free old chain
-                uint start = BitConverter.ToUInt32(dirBlock, existing * DIR_ENTRY_SIZE + 37);
+                uint start = ReadUInt(dir, existing * DIR_ENTRY_SIZE + 37);
                 FreeChain(fat, start);
-                ClearDirEntry(dirBlock, existing);
+                ClearDir(dir, existing);
             }
 
             int bs = (int)device.BlockSize;
-            int blocksNeeded = (data.Length + bs - 1) / bs;
-            if (blocksNeeded == 0) blocksNeeded = 1;
+            int need = Math.Max(1, (data.Length + bs - 1) / bs);
+            int[] chain = AllocBlocks(fat, need);
+            if (chain == null) throw new Exception("No space");
 
-            int[] allocated = AllocateBlocks(fat, blocksNeeded);
-            if (allocated == null) throw new Exception("No space");
-
-            // write blocks
-            int off = 0;
-            for (int i = 0; i < allocated.Length; i++)
+            int pos = 0;
+            for (int i = 0; i < chain.Length; i++)
             {
-                ulong diskBlock = DATA_START_LBA + (ulong)allocated[i];
-                var outBlock = device.NewBlockArray(1);
-                Array.Clear(outBlock, 0, outBlock.Length);
-                int copyLen = Math.Min(bs, data.Length - off);
-                if (copyLen > 0) { Array.Copy(data, off, outBlock, 0, copyLen); off += copyLen; }
-                device.WriteBlock(diskBlock, 1, ref outBlock);
+                var blk = device.NewBlockArray(1);
+                Array.Clear(blk, 0, blk.Length);
+                int len = Math.Min(bs, data.Length - pos);
+                if (len > 0) Array.Copy(data, pos, blk, 0, len);
+                pos += Math.Max(0, len);
+                ulong lba = DATA_START_LBA + (ulong)chain[i];
+                device.WriteBlock(lba, 1, ref blk);
             }
 
-            // update fat chain
-            for (int i = 0; i < allocated.Length; i++)
-            {
-                uint next = (i == allocated.Length - 1) ? FAT_EOC : (uint)allocated[i + 1];
-                fat[allocated[i]] = next;
-            }
+            for (int i = 0; i < chain.Length; i++)
+                fat[chain[i]] = (i == chain.Length - 1) ? FAT_EOC : (uint)chain[i + 1];
 
-            // write fat back
-            var newFatBlock = device.NewBlockArray(1);
-            for (int i = 0; i < FAT_ENTRIES_PER_BLOCK; i++) BitConverter.GetBytes(fat[i]).CopyTo(newFatBlock, i * 4);
-            device.WriteBlock(FAT_LBA, 1, ref newFatBlock);
+            SaveFat(fat);
 
-            // write dir entry
-            int dirIdx = existing >= 0 ? existing : FindFreeDirIndex(dirBlock);
-            if (dirIdx < 0) throw new Exception("Directory full");
-            WriteDirEntryRaw(dirBlock, dirIdx, name, (uint)parentIdx, false, (uint)allocated[0], (uint)data.Length);
-            device.WriteBlock(DIR_LBA, 1, ref dirBlock);
+            int idx = existing >= 0 ? existing : FindFreeDir(dir);
+            WriteDir(dir, idx, name, (uint)parent, false, (uint)chain[0], (uint)data.Length);
+            SaveDir(dir);
         }
 
         public byte[] ReadFile(string path)
         {
-            int entryIdx = ResolvePathToIndex(path);
-            if (entryIdx < 0) throw new Exception("Not found");
+            int idx = ResolvePath(path);
+            if (idx < 0) throw new Exception("Not found");
+            var dir = LoadDir();
 
-            var dirBlock = device.NewBlockArray(1);
-            device.ReadBlock(DIR_LBA, 1, ref dirBlock);
+            int off = idx * DIR_ENTRY_SIZE;
+            if (dir[off + 36] == 1) throw new Exception("Is a directory");
 
-            int baseOff = entryIdx * DIR_ENTRY_SIZE;
-            byte isDir = dirBlock[baseOff + 36];
-            if (isDir == 1) throw new Exception("Is a directory");
+            uint start = ReadUInt(dir, off + 37);
+            uint size = ReadUInt(dir, off + 41);
 
-            uint start = BitConverter.ToUInt32(dirBlock, baseOff + 37);
-            uint size = BitConverter.ToUInt32(dirBlock, baseOff + 41);
-
-            var fatBlock = device.NewBlockArray(1);
-            device.ReadBlock(FAT_LBA, 1, ref fatBlock);
-            uint[] fat = ReadFat(fatBlock);
-
+            var fat = LoadFat();
+            var result = new byte[size];
+            int pos = 0;
             int bs = (int)device.BlockSize;
-            byte[] outBuff = new byte[size];
-            int outOff = 0;
+
             uint cur = start;
             while (cur != FAT_EOC)
             {
-                ulong diskBlock = DATA_START_LBA + cur;
-                var b = device.NewBlockArray(1);
-                device.ReadBlock(diskBlock, 1, ref b);
-                int copyLen = Math.Min(bs, (int)(size - (uint)outOff));
-                Array.Copy(b, 0, outBuff, outOff, copyLen);
-                outOff += copyLen;
+                var blk = device.NewBlockArray(1);
+                device.ReadBlock(DATA_START_LBA + cur, 1, ref blk);
+                int len = Math.Min(bs, (int)(size - (uint)pos));
+                if (len > 0) Array.Copy(blk, 0, result, pos, len);
+                pos += Math.Max(0, len);
                 cur = fat[cur];
             }
-            return outBuff;
+            return result;
         }
 
         public void Delete(string path)
         {
-            int entryIdx = ResolvePathToIndex(path);
-            if (entryIdx < 0) throw new Exception("Not found");
+            int idx = ResolvePath(path);
+            if (idx < 0) throw new Exception("Not found");
 
-            var dirBlock = device.NewBlockArray(1);
-            device.ReadBlock(DIR_LBA, 1, ref dirBlock);
+            var dir = LoadDir();
+            int off = idx * DIR_ENTRY_SIZE;
 
-            int baseOff = entryIdx * DIR_ENTRY_SIZE;
-            byte isDir = dirBlock[baseOff + 36];
-            if (isDir == 1)
+            bool isDir = dir[off + 36] == 1;
+            if (isDir)
             {
-                // ensure empty
                 for (int i = 0; i < DIR_ENTRIES_PER_BLOCK; i++)
-                {
-                    int bo = i * DIR_ENTRY_SIZE;
-                    uint p = BitConverter.ToUInt32(dirBlock, bo + 32);
-                    if (p == (uint)entryIdx) throw new Exception("Directory not empty");
-                }
-                ClearDirEntry(dirBlock, entryIdx);
-                device.WriteBlock(DIR_LBA, 1, ref dirBlock);
+                    if (ReadUInt(dir, i * DIR_ENTRY_SIZE + 32) == (uint)idx)
+                        throw new Exception("Directory not empty");
+
+                ClearDir(dir, idx);
+                SaveDir(dir);
                 return;
             }
-            // file: free chain + clear entry
-            uint start = BitConverter.ToUInt32(dirBlock, baseOff + 37);
-            var fatBlock = device.NewBlockArray(1);
-            device.ReadBlock(FAT_LBA, 1, ref fatBlock);
-            uint[] fat = ReadFat(fatBlock);
+
+            var fat = LoadFat();
+            uint start = ReadUInt(dir, off + 37);
             FreeChain(fat, start);
-            var newFatBlock = device.NewBlockArray(1);
-            for (int i = 0; i < FAT_ENTRIES_PER_BLOCK; i++) BitConverter.GetBytes(fat[i]).CopyTo(newFatBlock, i * 4);
-            device.WriteBlock(FAT_LBA, 1, ref newFatBlock);
-            ClearDirEntry(dirBlock, entryIdx);
-            device.WriteBlock(DIR_LBA, 1, ref dirBlock);
+            SaveFat(fat);
+
+            ClearDir(dir, idx);
+            SaveDir(dir);
         }
 
-        // ----- Helpers -----
-
-        // resolve parent directory index and name (for a path such as \a\b\file.txt -> parent index of \a\b and name = file.txt)
-        private (int parentIdx, string name) ResolveParent(string path)
+        // Internal helpers -------------------------------------------------------
+        private byte[] LoadDir()
         {
-            if (string.IsNullOrEmpty(path)) return (-1, null);
-            path = path.Replace('/', '\\');
-            if (!path.StartsWith("\\")) throw new Exception("Path must start with '\\'");
-            path = path.TrimEnd('\\');
-            if (path == "\\") return (0, null);
-
-            int last = path.LastIndexOf('\\');
-            string parentPath = path.Substring(0, last == 0 ? 1 : last);
-            string name = path.Substring(last + 1);
-            if (name.Length == 0) return (-1, null);
-
-            int pIdx = ResolvePathToIndex(parentPath);
-            return (pIdx, name);
+            var b = device.NewBlockArray(1);
+            device.ReadBlock(DIR_LBA, 1, ref b);
+            return b;
         }
 
-        // resolves a full path to a directory table index
-        private int ResolvePathToIndex(string path)
+        private void SaveDir(byte[] d) => device.WriteBlock(DIR_LBA, 1, ref d);
+
+        private uint[] LoadFat()
         {
-            if (string.IsNullOrEmpty(path)) return -1;
-            path = path.Replace('/', '\\');
-            if (!path.StartsWith("\\")) throw new Exception("Path must start with '\\'");
-            path = path.TrimEnd('\\');
-            if (path == "\\") return 0;
+            var b = device.NewBlockArray(1);
+            device.ReadBlock(FAT_LBA, 1, ref b);
+            uint[] fat = new uint[FAT_ENTRIES_PER_BLOCK];
+            for (int i = 0; i < FAT_ENTRIES_PER_BLOCK; i++) fat[i] = BitConverter.ToUInt32(b, i * 4);
+            return fat;
+        }
 
-            var parts = path.Substring(1).Split(new[] { '\\' }, StringSplitOptions.RemoveEmptyEntries);
-            var dirBlock = device.NewBlockArray(1);
-            device.ReadBlock(DIR_LBA, 1, ref dirBlock);
+        private void SaveFat(uint[] fat)
+        {
+            var b = device.NewBlockArray(1);
+            for (int i = 0; i < FAT_ENTRIES_PER_BLOCK; i++) BitConverter.GetBytes(fat[i]).CopyTo(b, i * 4);
+            device.WriteBlock(FAT_LBA, 1, ref b);
+        }
 
-            int curIdx = 0; // start root
-            foreach (var p in parts)
+        private string ReadName(byte[] d, int off)
+        {
+            int len = 0;
+            for (int i = 0; i < NAME_MAX; i++)
             {
-                bool found = false;
-                for (int i = 0; i < DIR_ENTRIES_PER_BLOCK; i++)
-                {
-                    int bo = i * DIR_ENTRY_SIZE;
-                    uint parent = BitConverter.ToUInt32(dirBlock, bo + 32);
-                    if (parent != (uint)curIdx) continue;
-                    string name = ReadName(dirBlock, bo);
-                    if (name == p)
-                    {
-                        curIdx = i;
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) return -1;
+                if (d[off + i] == 0) break;
+                len++;
             }
-            return curIdx;
+            return len == 0 ? null : Encoding.ASCII.GetString(d, off, len);
         }
 
-        private string ReadName(byte[] dirBlock, int baseOff)
+        private void WriteDir(byte[] d, int idx, string name, uint parent, bool isDir, uint start, uint size)
         {
-            int nameLen = 0;
-            for (int j = 0; j < NAME_MAX; j++)
-            {
-                if (dirBlock[baseOff + j] == 0) break;
-                nameLen++;
-            }
-            if (nameLen == 0) return null;
-            return Encoding.ASCII.GetString(dirBlock, baseOff, nameLen);
-        }
-
-        private void WriteDirEntryRaw(byte[] dirBlock, int idx, string name, uint parentIdx, bool isDir, uint start, uint size)
-        {
-            int baseOff = idx * DIR_ENTRY_SIZE;
-            // clear
-            for (int i = 0; i < DIR_ENTRY_SIZE; i++) dirBlock[baseOff + i] = 0;
-            // name
+            int off = idx * DIR_ENTRY_SIZE;
+            for (int i = 0; i < DIR_ENTRY_SIZE; i++) d[off + i] = 0;
             var nb = Encoding.ASCII.GetBytes(name);
-            int n = Math.Min(NAME_MAX, nb.Length);
-            Array.Copy(nb, 0, dirBlock, baseOff, n);
-            // parent
-            BitConverter.GetBytes(parentIdx).CopyTo(dirBlock, baseOff + 32);
-            // isDir
-            dirBlock[baseOff + 36] = (byte)(isDir ? 1 : 0);
-            // start
-            BitConverter.GetBytes(start).CopyTo(dirBlock, baseOff + 37);
-            // size
-            BitConverter.GetBytes(size).CopyTo(dirBlock, baseOff + 41);
+            Array.Copy(nb, 0, d, off, Math.Min(NAME_MAX, nb.Length));
+            BitConverter.GetBytes(parent).CopyTo(d, off + 32);
+            d[off + 36] = (byte)(isDir ? 1 : 0);
+            BitConverter.GetBytes(start).CopyTo(d, off + 37);
+            BitConverter.GetBytes(size).CopyTo(d, off + 41);
         }
 
-        private int FindFreeDirIndex(byte[] dirBlock)
+        private void ClearDir(byte[] d, int idx)
+        {
+            int off = idx * DIR_ENTRY_SIZE;
+            for (int i = 0; i < DIR_ENTRY_SIZE; i++) d[off + i] = 0;
+        }
+
+        private int FindFreeDir(byte[] d)
         {
             for (int i = 0; i < DIR_ENTRIES_PER_BLOCK; i++)
             {
-                int baseOff = i * DIR_ENTRY_SIZE;
                 bool empty = true;
-                for (int j = 0; j < NAME_MAX; j++) if (dirBlock[baseOff + j] != 0) { empty = false; break; }
+                for (int j = 0; j < NAME_MAX; j++) if (d[i * DIR_ENTRY_SIZE + j] != 0) { empty = false; break; }
                 if (empty) return i;
             }
             return -1;
         }
 
-        private int FindEntryIndexUnderParent(byte[] dirBlock, int parentIdx, string name)
+        private int FindUnder(byte[] d, int parent, string name)
         {
             for (int i = 0; i < DIR_ENTRIES_PER_BLOCK; i++)
             {
-                int baseOff = i * DIR_ENTRY_SIZE;
-                uint p = BitConverter.ToUInt32(dirBlock, baseOff + 32);
-                if (p != (uint)parentIdx) continue;
-                string cur = ReadName(dirBlock, baseOff);
-                if (cur == name) return i;
+                int off = i * DIR_ENTRY_SIZE;
+                if (ReadUInt(d, off + 32) != (uint)parent) continue;
+                if (ReadName(d, off) == name) return i;
             }
             return -1;
         }
 
-        private void ClearDirEntry(byte[] dirBlock, int idx)
+        private (int parent, string name) ResolveParent(string path)
         {
-            int baseOff = idx * DIR_ENTRY_SIZE;
-            for (int i = 0; i < DIR_ENTRY_SIZE; i++) dirBlock[baseOff + i] = 0;
+            if (string.IsNullOrEmpty(path) || !path.StartsWith("/")) return (-1, null);
+
+            // special-case root
+            if (path == "/") return (0, null);
+
+            // remove trailing slashes but don't lose a single leading slash
+            path = path.TrimEnd('/');
+            if (string.IsNullOrEmpty(path) || path == "/") return (0, null);
+
+            int cut = path.LastIndexOf('/');
+            if (cut < 0) return (-1, null); // malformed
+
+            string parent = path.Substring(0, cut == 0 ? 1 : cut);
+            string name = path.Substring(cut + 1);
+            if (string.IsNullOrEmpty(name)) return (-1, null);
+
+            int idx = ResolvePath(parent);
+            return (idx, name);
         }
 
-        private uint[] ReadFat(byte[] fatBlock)
+        private int ResolvePath(string path)
         {
-            uint[] fat = new uint[FAT_ENTRIES_PER_BLOCK];
-            for (int i = 0; i < FAT_ENTRIES_PER_BLOCK; i++) fat[i] = BitConverter.ToUInt32(fatBlock, i * 4);
-            return fat;
+            if (string.IsNullOrEmpty(path) || !path.StartsWith("/")) return -1;
+
+            // exact root
+            if (path == "/") return 0;
+
+            // normalize trailing slash
+            path = path.TrimEnd('/');
+            if (string.IsNullOrEmpty(path) || path == "/") return 0;
+
+            // split into components safely
+            var parts = path.Substring(1).Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+            var d = LoadDir();
+            int cur = 0;
+
+            foreach (var p in parts)
+            {
+                bool ok = false;
+                for (int i = 0; i < DIR_ENTRIES_PER_BLOCK; i++)
+                {
+                    int off = i * DIR_ENTRY_SIZE;
+                    if (ReadUInt(d, off + 32) != (uint)cur) continue;
+                    if (ReadName(d, off) == p)
+                    {
+                        cur = i;
+                        ok = true;
+                        break;
+                    }
+                }
+                if (!ok) return -1;
+            }
+            return cur;
         }
+        public int ResolvePathPublic(string path) => ResolvePath(path);
+
+        public bool IsDirectory(int index)
+        {
+            var d = LoadDir();
+            return d[index * 64 + 36] == 1;
+        }
+
+
+        private uint ReadUInt(byte[] d, int off) => BitConverter.ToUInt32(d, off);
 
         private void FreeChain(uint[] fat, uint start)
         {
-            if (start == FAT_FREE) return;
             uint cur = start;
             while (cur != FAT_EOC)
             {
-                uint next = fat[cur];
+                uint nxt = fat[cur];
                 fat[cur] = FAT_FREE;
-                if (next == FAT_EOC) break;
-                cur = next;
+                if (nxt == FAT_EOC) break;
+                cur = nxt;
             }
         }
 
-        private void AllocateChain(uint[] fat, int[] allocated)
+        private int[] AllocBlocks(uint[] fat, int count)
         {
-            for (int i = 0; i < allocated.Length; i++)
+            var list = new List<int>();
+            for (int i = 0; i < FAT_ENTRIES_PER_BLOCK && list.Count < count; i++)
             {
-                fat[allocated[i]] = (i == allocated.Length - 1) ? FAT_EOC : (uint)allocated[i + 1];
+                if (fat[i] == FAT_FREE) list.Add(i);
             }
-        }
-
-        private int[] AllocateBlocks(uint[] fat, int count)
-        {
-            var found = new System.Collections.Generic.List<int>();
-            for (int i = 0; i < FAT_ENTRIES_PER_BLOCK && found.Count < count; i++)
-            {
-                if (fat[i] == FAT_FREE) found.Add(i);
-            }
-            if (found.Count < count) return null;
-            return found.ToArray();
+            return list.Count == count ? list.ToArray() : null;
         }
     }
 }
