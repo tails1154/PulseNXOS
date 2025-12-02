@@ -194,6 +194,33 @@ namespace testOS.Exec
                             Console.Write((char)GuestBuffer[GuestPtr - 1]);
                         break;
                     }
+                    // Add these cases inside the large switch in ExecuteBytecode
+
+                    case 0x50: // JMP_REL16 (signed int16)
+                    {
+                        if (ip + 1 >= code.Length) throw new Exception("Truncated JMP");
+                        short rel = (short)(code[ip] | (code[ip + 1] << 8));
+                        ip += 2;
+                        int newIp = ip + rel;
+                        if (newIp < 0 || newIp > code.Length) throw new Exception("Invalid jump target");
+                        ip = newIp;
+                        break;
+                    }
+
+                    case 0x51: // JEQ_LAST_REL16 <byte> <lo><hi>
+                    {
+                        if (ip + 2 >= code.Length) throw new Exception("Truncated JEQ");
+                        byte val = code[ip++];
+                        short rel = (short)(code[ip] | (code[ip + 1] << 8));
+                        ip += 2;
+                        if (GuestPtr > 0 && GuestBuffer[GuestPtr - 1] == val)
+                        {
+                            int newIp = ip + rel;
+                            if (newIp < 0 || newIp > code.Length) throw new Exception("Invalid jump target");
+                            ip = newIp;
+                        }
+                        break;
+                    }
 
 
                     default:

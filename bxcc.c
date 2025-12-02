@@ -1,5 +1,6 @@
-// bxcc.c  -- bxlang -> .bx compiler (updated with syscalls)
-// Build: gcc -std=c11 -O2 -o bxcc bxcc.c
+/* Save as bxcc.c and compile:
+ *   gcc -std=c11 -O2 -o bxcc bxcc.c
+ */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,6 +24,10 @@
 #define OPCODE_PRINTBUF   0x12
 #define OPCODE_WRITEBUF   0x13
 #define OPCODE_PRINTLAST  0x14
+
+/* Jump opcodes for control flow */
+#define OPCODE_JMP_REL16  0x50
+#define OPCODE_JEQ_LAST   0x51
 
 /* NOOP */
 #define OPCODE_NOOP 0xF4
@@ -193,7 +198,166 @@ static int buf_push_bytes(Buffer *b, const unsigned char *src, size_t n) {
     return 1;
 }
 
-/* compile source into buffer; out_flags set to flags */
+/* compile a fragment of source (used for loop bodies).
+ *   This compiles until a '}' closing brace and returns updated pointer.
+ *   It supports all statements except top-level 'loop' (no nested loop support here).
+ *   breakiflast <num>; will emit a JEQ placeholder and record its offset via break_positions list.
+ */
+typedef struct { int *pos; int count; int cap; } IntList;
+static void ilist_init(IntList *l) { l->pos = NULL; l->count = l->cap = 0; }
+static void ilist_free(IntList *l) { free(l->pos); l->pos = NULL; l->count = l->cap = 0; }
+static int ilist_push(IntList *l, int v) {
+    if (l->count + 1 > l->cap) {
+        int ncap = l->cap ? l->cap * 2 : 16;
+        int *n = realloc(l->pos, ncap * sizeof(int));
+        if (!n) return 0;
+        l->pos = n; l->cap = ncap;
+    }
+    l->pos[l->count++] = v;
+    return 1;
+}
+
+/* compile_fragment: compile code from *p (pointer into source) until '}' is found.
+ *   Returns pointer after '}' (or NULL on error). */
+static char *compile_fragment(char *p, Buffer *out, char *errbuf, size_t errlen, unsigned char *flags, IntList *break_positions) {
+    while (1) {
+        p = skip_ws_and_comments(p);
+        if (!*p) { snprintf(errbuf, errlen, "Unexpected EOF in fragment"); return NULL; }
+        if (*p == '}') { return p + 1; } /* consume '}' and return */
+
+            char ident[64];
+            p = parse_ident(p, ident, sizeof(ident));
+            if (ident[0] == '\0') { snprintf(errbuf, errlen, "Expected identifier in fragment at: %.20s", p); return NULL; }
+
+            if (strcmp(ident, "print") == 0) {
+                unsigned char *str = NULL; size_t slen = 0;
+                p = parse_string_literal(p, &str, &slen);
+                if (!p) { snprintf(errbuf, errlen, "Invalid string literal"); return NULL; }
+                p = skip_ws_and_comments(p);
+                if (*p != ';') { free(str); snprintf(errbuf, errlen, "Expected ';' after print"); return NULL; }
+                p++;
+                if (!buf_push(out, OPCODE_PRINT)) { free(str); snprintf(errbuf, errlen, "OOM"); return NULL; }
+                if (!buf_push_bytes(out, str, slen)) { free(str); snprintf(errbuf, errlen, "OOM"); return NULL; }
+                if (!buf_push(out, 0x00)) { free(str); snprintf(errbuf, errlen, "OOM"); return NULL; }
+                free(str);
+                continue;
+            } else if (strcmp(ident, "putchar") == 0) {
+                unsigned char ch;
+                p = parse_char_literal(p, &ch);
+                if (!p) { snprintf(errbuf, errlen, "Invalid char literal"); return NULL; }
+                p = skip_ws_and_comments(p);
+                if (*p != ';') { snprintf(errbuf, errlen, "Expected ';' after putchar"); return NULL; }
+                p++;
+                if (!buf_push(out, OPCODE_PUTCHAR)) { snprintf(errbuf, errlen, "OOM"); return NULL; }
+                if (!buf_push(out, ch)) { snprintf(errbuf, errlen, "OOM"); return NULL; }
+                continue;
+            } else if (strcmp(ident, "exit") == 0) {
+                p = skip_ws_and_comments(p);
+                if (*p != ';') { snprintf(errbuf, errlen, "Expected ';' after exit"); return NULL; }
+                p++;
+                if (!buf_push(out, OPCODE_EXIT)) { snprintf(errbuf, errlen, "OOM"); return NULL; }
+                continue;
+            } else if (strcmp(ident, "clear") == 0) {
+                p = skip_ws_and_comments(p);
+                if (*p != ';') { snprintf(errbuf, errlen, "Expected ';' after clear"); return NULL; }
+                p++;
+                *flags |= FLAG_CONSOLE;
+                if (!buf_push(out, OPCODE_CLEAR)) { snprintf(errbuf, errlen, "OOM"); return NULL; }
+                continue;
+            } else if (strcmp(ident, "setcursor") == 0) {
+                int x=0,y=0;
+                p = parse_int_literal(p, &x); if (!p) { snprintf(errbuf, errlen, "Invalid X in setcursor"); return NULL; }
+                p = skip_ws_and_comments(p); if (*p == ',') p++;
+                p = parse_int_literal(p, &y); if (!p) { snprintf(errbuf, errlen, "Invalid Y in setcursor"); return NULL; }
+                p = skip_ws_and_comments(p); if (*p != ';') { snprintf(errbuf, errlen, "Expected ';' after setcursor"); return NULL; }
+                p++;
+                *flags |= FLAG_CONSOLE;
+                if (!buf_push(out, OPCODE_SETCURSOR)) { snprintf(errbuf, errlen, "OOM"); return NULL; }
+                if (!buf_push(out, (unsigned char)(x<0?0:(x>255?255:x)))) { snprintf(errbuf, errlen, "OOM"); return NULL; }
+                if (!buf_push(out, (unsigned char)(y<0?0:(y>255?255:y)))) { snprintf(errbuf, errlen, "OOM"); return NULL; }
+                continue;
+            } else if (strcmp(ident, "readkey") == 0) {
+                p = skip_ws_and_comments(p);
+                if (*p != ';') { snprintf(errbuf, errlen, "Expected ';' after readkey"); return NULL; }
+                p++;
+                *flags |= FLAG_CONSOLE;
+                if (!buf_push(out, OPCODE_READKEY)) { snprintf(errbuf, errlen, "OOM"); return NULL; }
+                continue;
+            } else if (strcmp(ident, "readfile") == 0) {
+                unsigned char *path = NULL; size_t plen = 0;
+                p = parse_string_literal(p, &path, &plen);
+                if (!p) { snprintf(errbuf, errlen, "Invalid string for readfile"); return NULL; }
+                p = skip_ws_and_comments(p);
+                if (*p != ';') { free(path); snprintf(errbuf, errlen, "Expected ';' after readfile"); return NULL; }
+                p++;
+                *flags |= FLAG_FILE_IO;
+                if (!buf_push(out, OPCODE_READFILE)) { free(path); snprintf(errbuf, errlen, "OOM"); return NULL; }
+                if (!buf_push_bytes(out, path, plen)) { free(path); snprintf(errbuf, errlen, "OOM"); return NULL; }
+                if (!buf_push(out, 0x00)) { free(path); snprintf(errbuf, errlen, "OOM"); return NULL; }
+                free(path);
+                continue;
+            } else if (strcmp(ident, "writefile") == 0) {
+                unsigned char *path=NULL; size_t plen=0; unsigned char *data=NULL; size_t dlen=0;
+                p = parse_string_literal(p, &path, &plen); if (!p) { snprintf(errbuf, errlen, "Invalid path in writefile"); return NULL; }
+                p = skip_ws_and_comments(p); if (*p != ',') { free(path); snprintf(errbuf, errlen, "Expected ','"); return NULL; } p++;
+                p = skip_ws_and_comments(p); p = parse_string_literal(p, &data, &dlen); if (!p) { free(path); free(data); snprintf(errbuf, errlen, "Invalid data in writefile"); return NULL; }
+                p = skip_ws_and_comments(p); if (*p != ';') { free(path); free(data); snprintf(errbuf, errlen, "Expected ';' after writefile"); return NULL; } p++;
+                *flags |= FLAG_FILE_IO;
+                if (!buf_push(out, OPCODE_WRITEFILE)) { free(path); free(data); snprintf(errbuf, errlen, "OOM"); return NULL; }
+                if (!buf_push_bytes(out, path, plen)) { free(path); free(data); snprintf(errbuf, errlen, "OOM"); return NULL; }
+                if (!buf_push(out, 0x00)) { free(path); free(data); snprintf(errbuf, errlen, "OOM"); return NULL; }
+                if (!buf_push_bytes(out, data, dlen)) { free(path); free(data); snprintf(errbuf, errlen, "OOM"); return NULL; }
+                if (!buf_push(out, 0x00)) { free(path); free(data); snprintf(errbuf, errlen, "OOM"); return NULL; }
+                free(path); free(data);
+                continue;
+            } else if (strcmp(ident, "printbuf") == 0) {
+                p = skip_ws_and_comments(p); if (*p != ';') { snprintf(errbuf, errlen, "Expected ';' after printbuf"); return NULL; } p++;
+                *flags |= FLAG_CONSOLE;
+                if (!buf_push(out, OPCODE_PRINTBUF)) { snprintf(errbuf, errlen, "OOM"); return NULL; }
+                continue;
+            } else if (strcmp(ident, "printlast") == 0) {
+                p = skip_ws_and_comments(p); if (*p != ';') { snprintf(errbuf, errlen, "Expected ';' after printlast"); return NULL; } p++;
+                *flags |= FLAG_CONSOLE;
+                if (!buf_push(out, OPCODE_PRINTLAST)) { snprintf(errbuf, errlen, "OOM"); return NULL; }
+                continue;
+            } else if (strcmp(ident, "writebuf") == 0) {
+                unsigned char *path = NULL; size_t plen = 0;
+                p = parse_string_literal(p, &path, &plen);
+                if (!p) { snprintf(errbuf, errlen, "Invalid path for writebuf"); return NULL; }
+                p = skip_ws_and_comments(p); if (*p != ';') { free(path); snprintf(errbuf, errlen, "Expected ';' after writebuf"); return NULL; } p++;
+                *flags |= FLAG_FILE_IO;
+                if (!buf_push(out, OPCODE_WRITEBUF)) { free(path); snprintf(errbuf, errlen, "OOM"); return NULL; }
+                if (!buf_push_bytes(out, path, plen)) { free(path); snprintf(errbuf, errlen, "OOM"); return NULL; }
+                if (!buf_push(out, 0x00)) { free(path); snprintf(errbuf, errlen, "OOM"); return NULL; }
+                free(path);
+                continue;
+            } else if (strcmp(ident, "breakiflast") == 0) {
+                /* Special for fragment: emit JEQ_LAST with placeholder rel (0x0000).
+                 *               Caller must patch this placeholder to jump to end-of-loop.
+                 *               Encoding: 0x51 <byte> <lo> <hi>
+                 */
+                int val = 0;
+                p = parse_int_literal(p, &val);
+                if (!p) { snprintf(errbuf, errlen, "Invalid number for breakiflast"); return NULL; }
+                p = skip_ws_and_comments(p); if (*p != ';') { snprintf(errbuf, errlen, "Expected ';' after breakiflast"); return NULL; } p++;
+                if (!buf_push(out, OPCODE_JEQ_LAST)) { snprintf(errbuf, errlen, "OOM"); return NULL; }
+                if (!buf_push(out, (unsigned char)val)) { snprintf(errbuf, errlen, "OOM"); return NULL; }
+                /* placeholder rel bytes (we'll fill later) */
+                int placeholder_offset = (int)out->len;
+                if (!buf_push(out, 0x00) || !buf_push(out, 0x00)) { snprintf(errbuf, errlen, "OOM"); return NULL; }
+                /* record placeholder offset so caller can patch it */
+                if (!ilist_push(break_positions, placeholder_offset)) { snprintf(errbuf, errlen, "OOM"); return NULL; }
+                continue;
+            } else {
+                snprintf(errbuf, errlen, "Unknown identifier in fragment: %s", ident);
+                return NULL;
+            }
+    }
+
+    return NULL; /* unreachable */
+}
+
+/* compile_source: top-level compiler that handles loop { ... } by using compile_fragment */
 static int compile_source(const char *src, Buffer *out, char *errbuf, size_t errlen, unsigned char *out_flags) {
     char *p = (char*)src;
     buf_init(out);
@@ -205,13 +369,78 @@ static int compile_source(const char *src, Buffer *out, char *errbuf, size_t err
 
         char ident[64];
         p = parse_ident(p, ident, sizeof(ident));
-        if (ident[0] == '\0') {
-            snprintf(errbuf, errlen, "Expected identifier at: %.20s", p);
-            buf_free(out);
-            return 1;
+        if (ident[0] == '\0') { snprintf(errbuf, errlen, "Expected identifier at: %.20s", p); buf_free(out); return 1; }
+
+        if (strcmp(ident, "loop") == 0) {
+            p = skip_ws_and_comments(p);
+            if (*p != '{') { snprintf(errbuf, errlen, "Expected '{' after loop"); buf_free(out); return 2; }
+            p++; /* consume '{' */
+
+            /* compile body into temporary buffer */
+            Buffer body;
+            buf_init(&body);
+            IntList break_positions;
+            ilist_init(&break_positions);
+
+            char *after = compile_fragment(p, &body, errbuf, errlen, &flags, &break_positions);
+            if (!after) { /* error already set */ buf_free(&body); ilist_free(&break_positions); buf_free(out); return 3; }
+
+            /* Now we know body length. We will emit body into out, but we must:
+             *               - For each recorded break placeholder offset in body, compute relative jump to end-of-loop
+             *                 The JEQ we emitted is located at body.pos = offset-3 (op + val + rel), placeholder offset points to rel low byte inside body.
+             *               - Layout in final out buffer: [body bytes] [JMP_REL16 back to start]
+             *               We'll emit body, then compute positions and patch rels, then emit JMP back to start.
+             */
+
+            /* compute start position in out (IP where body begins) */
+            int body_start = (int)out->len;
+
+            /* append body bytes to out */
+            if (!buf_push_bytes(out, body.data, body.len)) { snprintf(errbuf, errlen, "OOM"); buf_free(&body); ilist_free(&break_positions); buf_free(out); return 99; }
+
+            /* compute end position (IP after body) */
+            int end_of_body = (int)out->len;
+
+            /* patch each break placeholder: placeholder is inside out at (body_start + placeholder_offset)
+             *               We need to set rel = (end_of_body + size_of_jmp_padding_after_break) - (placeholder_ip_after_rel)
+             *               Since JEQ consumes (1 opcode + 1 byte val + 2 bytes rel) => rel is relative to IP after those 2 bytes
+             *               The IP after rel = (body_start + placeholder_offset + 2) (because placeholder_offset points to low byte of rel)
+             *               So desired rel = (end_of_body + 0) - (body_start + placeholder_offset + 2)
+             */
+            for (int i = 0; i < break_positions.count; ++i) {
+                int ph = break_positions.pos[i]; /* offset within body where low-byte of rel sits */
+                int rel = (end_of_body) - (body_start + ph + 2);
+                short srel = (short)rel;
+                unsigned char lo = (unsigned char)(srel & 0xFF);
+                unsigned char hi = (unsigned char)((srel >> 8) & 0xFF);
+                /* write into out at body_start + ph */
+                out->data[body_start + ph] = lo;
+                out->data[body_start + ph + 1] = hi;
+            }
+
+            /* Now emit a backward JMP to loop start:
+             *               JMP_REL16 rel_back where rel_back = body_start - (out_ip_after_jmp)
+             *               out_ip_after_jmp = end_of_body + 3 (opcode + 2 bytes) BUT we'll append jmp now, so compute rel relative to IP after the 2 bytes we write
+             *               After we push opcode and two bytes, ip after rel would be (end_of_body + 3)
+             *               So to jump back to body_start: rel = body_start - (end_of_body + 3)
+             */
+            if (!buf_push(out, OPCODE_JMP_REL16)) { snprintf(errbuf, errlen, "OOM"); buf_free(&body); ilist_free(&break_positions); buf_free(out); return 99; }
+            int rel_back = body_start - ((int)out->len + 2); /* because we will write 2 bytes now, ip after rel will be out->len + 2 */
+            short srel_back = (short)rel_back;
+            unsigned char lo = (unsigned char)(srel_back & 0xFF);
+            unsigned char hi = (unsigned char)((srel_back >> 8) & 0xFF);
+            if (!buf_push(out, lo) || !buf_push(out, hi)) { snprintf(errbuf, errlen, "OOM"); buf_free(&body); ilist_free(&break_positions); buf_free(out); return 99; }
+
+            /* free temp */
+            buf_free(&body);
+            ilist_free(&break_positions);
+
+            /* advance p to after the '}' (compile_fragment returns pointer to after '}') */
+            p = after;
+            continue;
         }
 
-        /* core statements */
+        /* top-level statements (same as in fragment but without breakiflast) */
         if (strcmp(ident, "print") == 0) {
             unsigned char *str = NULL; size_t slen = 0;
             p = parse_string_literal(p, &str, &slen);
@@ -240,10 +469,7 @@ static int compile_source(const char *src, Buffer *out, char *errbuf, size_t err
             p++;
             if (!buf_push(out, OPCODE_EXIT)) { snprintf(errbuf, errlen, "OOM"); buf_free(out); return 99; }
             continue;
-        }
-
-        /* console/syscall ops */
-        else if (strcmp(ident, "clear") == 0) {
+        } else if (strcmp(ident, "clear") == 0) {
             p = skip_ws_and_comments(p);
             if (*p != ';') { snprintf(errbuf, errlen, "Expected ';' after clear"); buf_free(out); return 10; }
             p++;
@@ -263,10 +489,8 @@ static int compile_source(const char *src, Buffer *out, char *errbuf, size_t err
             p++;
             flags |= FLAG_CONSOLE;
             if (!buf_push(out, OPCODE_SETCURSOR)) { snprintf(errbuf, errlen, "OOM"); buf_free(out); return 99; }
-            if (x < 0) x = 0; if (x > 255) x = 255;
-            if (y < 0) y = 0; if (y > 255) y = 255;
-            if (!buf_push(out, (unsigned char)x)) { snprintf(errbuf, errlen, "OOM"); buf_free(out); return 99; }
-            if (!buf_push(out, (unsigned char)y)) { snprintf(errbuf, errlen, "OOM"); buf_free(out); return 99; }
+            if (!buf_push(out, (unsigned char)(x<0?0:(x>255?255:x)))) { snprintf(errbuf, errlen, "OOM"); buf_free(out); return 99; }
+            if (!buf_push(out, (unsigned char)(y<0?0:(y>255?255:y)))) { snprintf(errbuf, errlen, "OOM"); buf_free(out); return 99; }
             continue;
         } else if (strcmp(ident, "readkey") == 0) {
             p = skip_ws_and_comments(p);
@@ -311,16 +535,12 @@ static int compile_source(const char *src, Buffer *out, char *errbuf, size_t err
             free(path); free(data);
             continue;
         } else if (strcmp(ident, "printbuf") == 0) {
-            p = skip_ws_and_comments(p);
-            if (*p != ';') { snprintf(errbuf, errlen, "Expected ';' after printbuf"); buf_free(out); return 21; }
-            p++;
+            p = skip_ws_and_comments(p); if (*p != ';') { snprintf(errbuf, errlen, "Expected ';' after printbuf"); buf_free(out); return 21; } p++;
             flags |= FLAG_CONSOLE;
             if (!buf_push(out, OPCODE_PRINTBUF)) { snprintf(errbuf, errlen, "OOM"); buf_free(out); return 99; }
             continue;
         } else if (strcmp(ident, "printlast") == 0) {
-            p = skip_ws_and_comments(p);
-            if (*p != ';') { snprintf(errbuf, errlen, "Expected ';' after printlast"); buf_free(out); return 22; }
-            p++;
+            p = skip_ws_and_comments(p); if (*p != ';') { snprintf(errbuf, errlen, "Expected ';' after printlast"); buf_free(out); return 22; } p++;
             flags |= FLAG_CONSOLE;
             if (!buf_push(out, OPCODE_PRINTLAST)) { snprintf(errbuf, errlen, "OOM"); buf_free(out); return 99; }
             continue;
