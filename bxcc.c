@@ -8,7 +8,31 @@
 #include <stdint.h>
 #include <ctype.h>
 
-/* Opcodes */
+#include <stdbool.h> // For bool type
+#include <string.h>  // For strlen
+
+// Function to check if a string starts with a given prefix
+bool startsWith(const char* str, const char* prefix) {
+    // Get the lengths of the string and the prefix
+    size_t str_len = strlen(str);
+    size_t prefix_len = strlen(prefix);
+
+    // If the prefix is longer than the string, it cannot be a prefix
+    if (prefix_len > str_len) {
+        return false;
+    }
+
+    // Compare characters from the beginning of both strings
+    // up to the length of the prefix
+    for (size_t i = 0; i < prefix_len; ++i) {
+        if (str[i] != prefix[i]) {
+            return false; // Mismatch found
+        }
+    }
+
+    // If all characters match, the string starts with the prefix
+    return true;
+}/* Opcodes */
 #define OPCODE_PUTCHAR   0x01
 #define OPCODE_PRINT     0x02
 #define OPCODE_EXIT      0xFF
@@ -217,9 +241,67 @@ static int ilist_push(IntList *l, int v) {
     return 1;
 }
 
+/* --- Variable table support --- */
+typedef enum { VAR_INT = 1, VAR_STR = 2 } var_type_t;
+typedef struct {
+    char name[64];
+    var_type_t type;
+    int int_value;
+    char *str_value; /* null-terminated, malloc'd */
+} bx_var_t;
+#define MAX_VARS 512
+
+static bx_var_t* find_var(bx_var_t *vars, int var_count, const char *name) {
+    for (int i = 0; i < var_count; ++i) {
+        if (strcmp(vars[i].name, name) == 0) return &vars[i];
+    }
+    return NULL;
+}
+
+/* parse either a string literal or a variable name (string variable).
+ * On success returns new p and sets *out to malloc'd buffer and *out_len.
+ * If a variable is used it copies its value. */
+static char* parse_string_or_var(char *p, unsigned char **out, size_t *out_len, bx_var_t *vars, int var_count, char *errbuf, size_t errlen) {
+    p = skip_ws_and_comments(p);
+    if (*p == '\"') {
+        return parse_string_literal(p, out, out_len);
+    } else {
+        char name[64];
+        char *np = parse_ident(p, name, sizeof(name));
+        if (name[0] == '\0') { snprintf(errbuf, errlen, "Expected string literal or variable"); return NULL; }
+        bx_var_t *v = find_var(vars, var_count, name);
+        if (!v) { snprintf(errbuf, errlen, "Undefined variable: %s", name); return NULL; }
+        if (v->type != VAR_STR) { snprintf(errbuf, errlen, "Variable %s is not a string", name); return NULL; }
+        size_t sl = strlen(v->str_value);
+        unsigned char *buf = malloc(sl);
+        if (!buf) { snprintf(errbuf, errlen, "OOM"); return NULL; }
+        memcpy(buf, v->str_value, sl);
+        *out = buf;
+        *out_len = sl;
+        return np;
+    }
+}
+
+/* parse either an integer literal or an integer/char variable */
+static char* parse_int_or_var(char *p, int *out_val, bx_var_t *vars, int var_count, char *errbuf, size_t errlen) {
+    p = skip_ws_and_comments(p);
+    if (*p == '-' || isdigit((unsigned char)*p)) {
+        return parse_int_literal(p, out_val);
+    } else {
+        char name[64];
+        char *np = parse_ident(p, name, sizeof(name));
+        if (name[0] == '\0') { snprintf(errbuf, errlen, "Expected int literal or variable"); return NULL; }
+        bx_var_t *v = find_var(vars, var_count, name);
+        if (!v) { snprintf(errbuf, errlen, "Undefined variable: %s", name); return NULL; }
+        if (v->type != VAR_INT) { snprintf(errbuf, errlen, "Variable %s is not an int", name); return NULL; }
+        *out_val = v->int_value;
+        return np;
+    }
+}
+
 /* compile_fragment: compile code from *p (pointer into source) until '}' is found.
  *   Returns pointer after '}' (or NULL on error). */
-static char *compile_fragment(char *p, Buffer *out, char *errbuf, size_t errlen, unsigned char *flags, IntList *break_positions) {
+static char *compile_fragment(char *p, Buffer *out, char *errbuf, size_t errlen, unsigned char *flags, IntList *break_positions, bx_var_t *vars, int var_count) {
     while (1) {
         p = skip_ws_and_comments(p);
         if (!*p) { snprintf(errbuf, errlen, "Unexpected EOF in fragment"); return NULL; }
@@ -231,8 +313,8 @@ static char *compile_fragment(char *p, Buffer *out, char *errbuf, size_t errlen,
 
             if (strcmp(ident, "print") == 0) {
                 unsigned char *str = NULL; size_t slen = 0;
-                p = parse_string_literal(p, &str, &slen);
-                if (!p) { snprintf(errbuf, errlen, "Invalid string literal"); return NULL; }
+                p = parse_string_or_var(p, &str, &slen, vars, var_count, errbuf, errlen);
+                if (!p) { snprintf(errbuf, errlen, "Invalid string literal or variable"); return NULL; }
                 p = skip_ws_and_comments(p);
                 if (*p != ';') { free(str); snprintf(errbuf, errlen, "Expected ';' after print"); return NULL; }
                 p++;
@@ -266,9 +348,9 @@ static char *compile_fragment(char *p, Buffer *out, char *errbuf, size_t errlen,
                 continue;
             } else if (strcmp(ident, "setcursor") == 0) {
                 int x=0,y=0;
-                p = parse_int_literal(p, &x); if (!p) { snprintf(errbuf, errlen, "Invalid X in setcursor"); return NULL; }
+                p = parse_int_or_var(p, &x, vars, var_count, errbuf, errlen); if (!p) { snprintf(errbuf, errlen, "Invalid X in setcursor"); return NULL; }
                 p = skip_ws_and_comments(p); if (*p == ',') p++;
-                p = parse_int_literal(p, &y); if (!p) { snprintf(errbuf, errlen, "Invalid Y in setcursor"); return NULL; }
+                p = parse_int_or_var(p, &y, vars, var_count, errbuf, errlen); if (!p) { snprintf(errbuf, errlen, "Invalid Y in setcursor"); return NULL; }
                 p = skip_ws_and_comments(p); if (*p != ';') { snprintf(errbuf, errlen, "Expected ';' after setcursor"); return NULL; }
                 p++;
                 *flags |= FLAG_CONSOLE;
@@ -285,7 +367,7 @@ static char *compile_fragment(char *p, Buffer *out, char *errbuf, size_t errlen,
                 continue;
             } else if (strcmp(ident, "readfile") == 0) {
                 unsigned char *path = NULL; size_t plen = 0;
-                p = parse_string_literal(p, &path, &plen);
+                p = parse_string_or_var(p, &path, &plen, vars, var_count, errbuf, errlen);
                 if (!p) { snprintf(errbuf, errlen, "Invalid string for readfile"); return NULL; }
                 p = skip_ws_and_comments(p);
                 if (*p != ';') { free(path); snprintf(errbuf, errlen, "Expected ';' after readfile"); return NULL; }
@@ -298,9 +380,9 @@ static char *compile_fragment(char *p, Buffer *out, char *errbuf, size_t errlen,
                 continue;
             } else if (strcmp(ident, "writefile") == 0) {
                 unsigned char *path=NULL; size_t plen=0; unsigned char *data=NULL; size_t dlen=0;
-                p = parse_string_literal(p, &path, &plen); if (!p) { snprintf(errbuf, errlen, "Invalid path in writefile"); return NULL; }
+                p = parse_string_or_var(p, &path, &plen, vars, var_count, errbuf, errlen); if (!p) { snprintf(errbuf, errlen, "Invalid path in writefile"); return NULL; }
                 p = skip_ws_and_comments(p); if (*p != ',') { free(path); snprintf(errbuf, errlen, "Expected ','"); return NULL; } p++;
-                p = skip_ws_and_comments(p); p = parse_string_literal(p, &data, &dlen); if (!p) { free(path); free(data); snprintf(errbuf, errlen, "Invalid data in writefile"); return NULL; }
+                p = skip_ws_and_comments(p); p = parse_string_or_var(p, &data, &dlen, vars, var_count, errbuf, errlen); if (!p) { free(path); free(data); snprintf(errbuf, errlen, "Invalid data in writefile"); return NULL; }
                 p = skip_ws_and_comments(p); if (*p != ';') { free(path); free(data); snprintf(errbuf, errlen, "Expected ';' after writefile"); return NULL; } p++;
                 *flags |= FLAG_FILE_IO;
                 if (!buf_push(out, OPCODE_WRITEFILE)) { free(path); free(data); snprintf(errbuf, errlen, "OOM"); return NULL; }
@@ -322,9 +404,11 @@ static char *compile_fragment(char *p, Buffer *out, char *errbuf, size_t errlen,
                 continue;
             } else if (strcmp(ident, "writebuf") == 0) {
                 unsigned char *path = NULL; size_t plen = 0;
-                p = parse_string_literal(p, &path, &plen);
+                p = parse_string_or_var(p, &path, &plen, vars, var_count, errbuf, errlen);
                 if (!p) { snprintf(errbuf, errlen, "Invalid path for writebuf"); return NULL; }
-                p = skip_ws_and_comments(p); if (*p != ';') { free(path); snprintf(errbuf, errlen, "Expected ';' after writebuf"); return NULL; } p++;
+                p = skip_ws_and_comments(p);
+                if (*p != ';') { free(path); snprintf(errbuf, errlen, "Expected ';' after writebuf"); return NULL; }
+                p++;
                 *flags |= FLAG_FILE_IO;
                 if (!buf_push(out, OPCODE_WRITEBUF)) { free(path); snprintf(errbuf, errlen, "OOM"); return NULL; }
                 if (!buf_push_bytes(out, path, plen)) { free(path); snprintf(errbuf, errlen, "OOM"); return NULL; }
@@ -337,7 +421,7 @@ static char *compile_fragment(char *p, Buffer *out, char *errbuf, size_t errlen,
                  *               Encoding: 0x51 <byte> <lo> <hi>
                  */
                 int val = 0;
-                p = parse_int_literal(p, &val);
+                p = parse_int_or_var(p, &val, vars, var_count, errbuf, errlen);
                 if (!p) { snprintf(errbuf, errlen, "Invalid number for breakiflast"); return NULL; }
                 p = skip_ws_and_comments(p); if (*p != ';') { snprintf(errbuf, errlen, "Expected ';' after breakiflast"); return NULL; } p++;
                 if (!buf_push(out, OPCODE_JEQ_LAST)) { snprintf(errbuf, errlen, "OOM"); return NULL; }
@@ -362,6 +446,8 @@ static int compile_source(const char *src, Buffer *out, char *errbuf, size_t err
     char *p = (char*)src;
     buf_init(out);
     unsigned char flags = 0;
+    /* variable table for this compilation unit */
+    bx_var_t vars[MAX_VARS]; int var_count = 0; for (int _i=0; _i<MAX_VARS; ++_i) { vars[_i].name[0]=0; vars[_i].str_value=NULL; }
 
     while (1) {
         p = skip_ws_and_comments(p);
@@ -382,7 +468,7 @@ static int compile_source(const char *src, Buffer *out, char *errbuf, size_t err
             IntList break_positions;
             ilist_init(&break_positions);
 
-            char *after = compile_fragment(p, &body, errbuf, errlen, &flags, &break_positions);
+            char *after = compile_fragment(p, &body, errbuf, errlen, &flags, &break_positions, vars, var_count);
             if (!after) { /* error already set */ buf_free(&body); ilist_free(&break_positions); buf_free(out); return 3; }
 
             /* Now we know body length. We will emit body into out, but we must:
@@ -438,12 +524,55 @@ static int compile_source(const char *src, Buffer *out, char *errbuf, size_t err
             /* advance p to after the '}' (compile_fragment returns pointer to after '}') */
             p = after;
             continue;
+        } else if (strcmp(ident, "var") == 0) {
+            /* parse: var NAME = <literal>; */
+            char vname[64];
+            p = parse_ident(p, vname, sizeof(vname));
+            if (vname[0] == '\0') { snprintf(errbuf, errlen, "Expected variable name after 'var'"); buf_free(out); return 25; }
+            p = skip_ws_and_comments(p);
+            if (*p != '=') { snprintf(errbuf, errlen, "Expected '=' after variable name"); buf_free(out); return 26; }
+            p++;
+            p = skip_ws_and_comments(p);
+            if (var_count + 1 > MAX_VARS) { snprintf(errbuf, errlen, "Too many variables"); buf_free(out); return 27; }
+            bx_var_t *vv = &vars[var_count];
+            vv->name[0] = '\0'; vv->type = VAR_INT; vv->int_value = 0; vv->str_value = NULL;
+            if (*p == '\"') {
+                unsigned char *s = NULL; size_t sl = 0;
+                p = parse_string_literal(p, &s, &sl);
+                if (!p) { snprintf(errbuf, errlen, "Invalid string literal in var"); buf_free(out); return 28; }
+                /* store null-terminated copy */
+                vv->type = VAR_STR;
+                vv->str_value = malloc(sl + 1);
+                if (!vv->str_value) { free(s); snprintf(errbuf, errlen, "OOM"); buf_free(out); return 29; }
+                memcpy(vv->str_value, s, sl); vv->str_value[sl] = '\0';
+                free(s);
+            } else if (*p == '\'') {
+                unsigned char ch = 0;
+                char *np = parse_char_literal(p, &ch);
+                if (!np) { snprintf(errbuf, errlen, "Invalid char literal in var"); buf_free(out); return 30; }
+                p = np;
+                vv->type = VAR_INT;
+                vv->int_value = (int)ch;
+            } else {
+                int ival = 0;
+                p = parse_int_literal(p, &ival);
+                if (!p) { snprintf(errbuf, errlen, "Invalid int literal in var"); buf_free(out); return 31; }
+                vv->type = VAR_INT;
+                vv->int_value = ival;
+            }
+            p = skip_ws_and_comments(p);
+            if (*p != ';') { snprintf(errbuf, errlen, "Expected ';' after var declaration"); buf_free(out); return 32; }
+            p++;
+            /* copy name */
+            strncpy(vv->name, vname, sizeof(vv->name)-1); vv->name[sizeof(vv->name)-1]=0;
+            var_count++;
+            continue;
         }
 
         /* top-level statements (same as in fragment but without breakiflast) */
         if (strcmp(ident, "print") == 0) {
             unsigned char *str = NULL; size_t slen = 0;
-            p = parse_string_literal(p, &str, &slen);
+            p = parse_string_or_var(p, &str, &slen, vars, var_count, errbuf, errlen);
             if (!p) { snprintf(errbuf, errlen, "Invalid string literal"); buf_free(out); return 2; }
             p = skip_ws_and_comments(p);
             if (*p != ';') { free(str); snprintf(errbuf, errlen, "Expected ';' after print"); buf_free(out); return 3; }
@@ -452,6 +581,8 @@ static int compile_source(const char *src, Buffer *out, char *errbuf, size_t err
             if (!buf_push_bytes(out, str, slen)) { free(str); snprintf(errbuf, errlen, "OOM"); buf_free(out); return 99; }
             if (!buf_push(out, 0x00)) { free(str); snprintf(errbuf, errlen, "OOM"); buf_free(out); return 99; }
             free(str);
+            continue;
+        } else if (startsWith(ident, "#")) {
             continue;
         } else if (strcmp(ident, "putchar") == 0) {
             unsigned char ch;
@@ -478,11 +609,11 @@ static int compile_source(const char *src, Buffer *out, char *errbuf, size_t err
             continue;
         } else if (strcmp(ident, "setcursor") == 0) {
             int x = 0, y = 0;
-            p = parse_int_literal(p, &x);
+            p = parse_int_or_var(p, &x, vars, var_count, errbuf, errlen);
             if (!p) { snprintf(errbuf, errlen, "Invalid X in setcursor"); buf_free(out); return 11; }
             p = skip_ws_and_comments(p);
             if (*p == ',') p++;
-            p = parse_int_literal(p, &y);
+            p = parse_int_or_var(p, &y, vars, var_count, errbuf, errlen);
             if (!p) { snprintf(errbuf, errlen, "Invalid Y in setcursor"); buf_free(out); return 12; }
             p = skip_ws_and_comments(p);
             if (*p != ';') { snprintf(errbuf, errlen, "Expected ';' after setcursor"); buf_free(out); return 13; }
@@ -501,7 +632,7 @@ static int compile_source(const char *src, Buffer *out, char *errbuf, size_t err
             continue;
         } else if (strcmp(ident, "readfile") == 0) {
             unsigned char *path = NULL; size_t plen = 0;
-            p = parse_string_literal(p, &path, &plen);
+            p = parse_string_or_var(p, &path, &plen, vars, var_count, errbuf, errlen);
             if (!p) { snprintf(errbuf, errlen, "Invalid string for readfile"); buf_free(out); return 15; }
             p = skip_ws_and_comments(p);
             if (*p != ';') { free(path); snprintf(errbuf, errlen, "Expected ';' after readfile"); buf_free(out); return 16; }
@@ -515,13 +646,13 @@ static int compile_source(const char *src, Buffer *out, char *errbuf, size_t err
         } else if (strcmp(ident, "writefile") == 0) {
             unsigned char *path = NULL; size_t plen = 0;
             unsigned char *data = NULL; size_t dlen = 0;
-            p = parse_string_literal(p, &path, &plen);
+            p = parse_string_or_var(p, &path, &plen, vars, var_count, errbuf, errlen);
             if (!p) { snprintf(errbuf, errlen, "Invalid path string for writefile"); buf_free(out); return 17; }
             p = skip_ws_and_comments(p);
             if (*p != ',') { free(path); snprintf(errbuf, errlen, "Expected ',' after path in writefile"); buf_free(out); return 18; }
             p++;
             p = skip_ws_and_comments(p);
-            p = parse_string_literal(p, &data, &dlen);
+            p = parse_string_or_var(p, &data, &dlen, vars, var_count, errbuf, errlen);
             if (!p) { free(path); free(data); snprintf(errbuf, errlen, "Invalid data string for writefile"); buf_free(out); return 19; }
             p = skip_ws_and_comments(p);
             if (*p != ';') { free(path); free(data); snprintf(errbuf, errlen, "Expected ';' after writefile"); buf_free(out); return 20; }
@@ -546,7 +677,7 @@ static int compile_source(const char *src, Buffer *out, char *errbuf, size_t err
             continue;
         } else if (strcmp(ident, "writebuf") == 0) {
             unsigned char *path = NULL; size_t plen = 0;
-            p = parse_string_literal(p, &path, &plen);
+            p = parse_string_or_var(p, &path, &plen, vars, var_count, errbuf, errlen);
             if (!p) { snprintf(errbuf, errlen, "Invalid path string for writebuf"); buf_free(out); return 23; }
             p = skip_ws_and_comments(p);
             if (*p != ';') { free(path); snprintf(errbuf, errlen, "Expected ';' after writebuf"); buf_free(out); return 24; }
@@ -568,6 +699,9 @@ static int compile_source(const char *src, Buffer *out, char *errbuf, size_t err
     if (out->len == 0 || out->data[out->len - 1] != OPCODE_EXIT) {
         if (!buf_push(out, OPCODE_EXIT)) { snprintf(errbuf, errlen, "OOM"); buf_free(out); return 99; }
     }
+
+    /* free variable string storage */
+    for (int _vi=0; _vi<var_count; ++_vi) if (vars[_vi].str_value) { free(vars[_vi].str_value); vars[_vi].str_value = NULL; }
 
     *out_flags = flags;
     return 0;

@@ -1,34 +1,15 @@
-// tiny editor
-print "Tiny Editor\n";
-print "Type text. Ctrl-S to save, Ctrl-Q to quit.\n";
-print "-------------------------------------------\n";
-
-let path "/home.txt";   // change this if you want
-
-loop:
-
-    syscall_readkey       // 0x20 — puts 1 byte into guest buffer
-
-    // copy last guest byte into 'c'
-    get_guest_last -> c
-
-    if c == 17 goto save       // Ctrl-Q (0x11)
-    if c == 19 goto writefile  // Ctrl-S (0x13)
-
-    // regular character — append to buffer
-    append_guest c
-
-    // print it on screen
-    putchar c
-
-    goto loop
-
-save:
-    print "\n(save aborted, Ctrl-Q hit)\n";
-    exit;
-
-writefile:
-    print "\nSaving...\n";
-    writebuf path      // uses opcode 0x13
-    print "Saved.\n";
-    exit;
+var FILENAME = "text.txt";
+print "Opening file...\n";
+readfile FILENAME;
+print "\nCurrent contents:\n";
+printbuf;
+print "\nEnter a single line (press Enter to finish):\n";
+readfile FILENAME;
+loop {
+    readkey;
+    printlast;
+    breakiflast 13;
+}
+writebuf FILENAME;
+print "\nSaved.\n";
+exit;

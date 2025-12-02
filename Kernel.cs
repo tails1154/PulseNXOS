@@ -239,6 +239,11 @@ namespace testOS
                             Console.WriteLine("ERR: " + ex.Message);
                         }
                         break;
+                    case "edit":
+                        if (arg == null) Console.WriteLine("usage: edit <file>");
+                        else TextEditor.Run(fs, ResolvePath(arg));
+                        break;
+
                     case "help":
                         Console.WriteLine("Available commands:");
                         Console.WriteLine("  help              - Show this help menu");
@@ -251,6 +256,7 @@ namespace testOS
                         Console.WriteLine("  cd <dir>          - Change working directory");
                         Console.WriteLine("  pwd               - Show current directory");
                         Console.WriteLine("  run <file>        - Execute a BadExec (.bx) binary");
+                        Console.WriteLine("  edit <file>       - Edit a file");
                         break;
 
 
