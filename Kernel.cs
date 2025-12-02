@@ -229,9 +229,23 @@ namespace testOS
                         }
                         break;
 
+                    case "help":
+                        Console.WriteLine("Available commands:");
+                        Console.WriteLine("  help              - Show this help menu");
+                        Console.WriteLine("  format            - Format disk with BadFS3");
+                        Console.WriteLine("  mkdir <dir>       - Create directory");
+                        Console.WriteLine("  ls [dir]          - List directory contents");
+                        Console.WriteLine("  write <file>      - Write text to file");
+                        Console.WriteLine("  read <file>       - Read file contents");
+                        Console.WriteLine("  rm <path>         - Delete file or directory");
+                        Console.WriteLine("  cd <dir>          - Change working directory");
+                        Console.WriteLine("  pwd               - Show current directory");
+                        Console.WriteLine("  run <file>        - Execute a BadExec (.bx) binary");
+                        break;
+
 
                     default:
-                        Console.WriteLine("commands: format mkdir ls write read rm rmdir cd pwd");
+                        Console.WriteLine("Command not found. Type 'help' for help.");
                         break;
                 }
             }
