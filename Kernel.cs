@@ -238,9 +238,7 @@ namespace testOS
                         {
                             Console.WriteLine("ERR: " + ex.Message);
                         }
-
                         break;
-
                     case "help":
                         Console.WriteLine("Available commands:");
                         Console.WriteLine("  help              - Show this help menu");
