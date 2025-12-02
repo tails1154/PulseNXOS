@@ -200,6 +200,35 @@ namespace testOS
                     case "pwd":
                         Console.WriteLine(currentDir);
                         break;
+                    case "run":
+                        if (!diskAvailable)
+                        {
+                            Console.WriteLine("ERR: no disk / filesystem available");
+                            break;
+                        }
+                        if (arg == null)
+                        {
+                            Console.WriteLine("usage: run <file>");
+                            break;
+                        }
+
+                        try
+                        {
+                            var filePath = ResolvePath(arg);
+                            var exeData = fs.ReadFile(filePath);
+
+                            Console.WriteLine($"[ RUN ] {filePath}");
+
+                            testOS.Exec.BadExecLoader.RunExecutable(exeData);
+
+                            Console.WriteLine("\n[ OK ] program finished");
+                        }
+                        catch (Exception ex)
+                        {
+                            Console.WriteLine("ERR: " + ex.Message);
+                        }
+                        break;
+
 
                     default:
                         Console.WriteLine("commands: format mkdir ls write read rm rmdir cd pwd");
