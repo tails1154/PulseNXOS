@@ -124,6 +124,37 @@ namespace testOS
                     if (arg == null) Console.WriteLine("usage: edit <file>");
                     else TextEditor.Run(fs, resolvePath(arg));
                     break;
+                case "echo":
+                    if (arg == null)
+                    {
+                        Console.WriteLine("usafe: echo <text>");
+                    } else {
+                        Console.WriteLine(arg);
+                    }
+                    break;
+                case "batch":
+                    if (arg == null)
+                    {
+                        Console.WriteLine("usage: batch <file>");
+                        break;
+                    }
+
+                    try
+                    {
+                        var pathh = resolvePath(arg);
+                        var textt = Encoding.UTF8.GetString(fs.ReadFile(pathh));
+
+                        foreach (var linee in textt.Replace("\r", "").Split('\n'))
+                        {
+                            if (!string.IsNullOrWhiteSpace(linee))
+                                Execute(linee);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine("ERR: " + ex.Message);
+                    }
+                    break;
 
                 case "help":
                     Console.WriteLine("Available commands:");
@@ -138,6 +169,8 @@ namespace testOS
                     Console.WriteLine("  pwd");
                     Console.WriteLine("  run <file>");
                     Console.WriteLine("  edit <file>");
+                    Console.WriteLine("  echo <text>");
+                    Console.WriteLine("  batch <file>");
                     break;
 
                 default:

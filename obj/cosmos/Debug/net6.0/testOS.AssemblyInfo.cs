@@ -14,7 +14,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Debug")]
 [assembly: System.Reflection.AssemblyDescriptionAttribute("Use VMware Player or Workstation to deploy and debug.")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+fbdef045d91e53a9612ed5e27b1b67aa3d3e95b3")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+8f67ffac504416dddad203a43902b282f9f6b90d")]
 [assembly: System.Reflection.AssemblyProductAttribute("testOS")]
 [assembly: System.Reflection.AssemblyTitleAttribute("testOS")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]

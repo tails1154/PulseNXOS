@@ -62,7 +62,7 @@ namespace testOS
             diskAvailable = true;
 
             if (fs.Detect()) Console.WriteLine("[ OK ] BadFS3 detected");
-            else Console.WriteLine("[ WARN ] No BadFS3 present. Type 'format' to create.");
+            else Console.WriteLine("[ WARN ] No BadFS3 present. Type 'format' to create. (DISK 0 WILL BE FORMATTED)");
             interpreter = new CommandInterpreter(
                 fs,
                 ResolvePath,
