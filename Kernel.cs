@@ -206,6 +206,7 @@ namespace testOS
                             Console.WriteLine("ERR: no disk / filesystem available");
                             break;
                         }
+
                         if (arg == null)
                         {
                             Console.WriteLine("usage: run <file>");
@@ -219,14 +220,25 @@ namespace testOS
 
                             Console.WriteLine($"[ RUN ] {filePath}");
 
-                            testOS.Exec.BadExecLoader.RunExecutable(exeData);
+                            // New signature: pass fs instance
+                            testOS.Exec.BadExecLoader.RunExecutable(exeData, fs);
 
-                            Console.WriteLine("\n[ OK ] program finished");
+                            // Retrieve guest buffer output (from readfile / readkey opcodes)
+                            var guestOut = testOS.Exec.BadExecLoader.GetGuestOutput();
+                            if (!string.IsNullOrEmpty(guestOut))
+                            {
+                                Console.WriteLine();
+                                Console.WriteLine("[ GUEST OUTPUT ]");
+                                Console.WriteLine(guestOut);
+                            }
+
+                            Console.WriteLine("[ OK ] program finished");
                         }
                         catch (Exception ex)
                         {
                             Console.WriteLine("ERR: " + ex.Message);
                         }
+
                         break;
 
                     case "help":
