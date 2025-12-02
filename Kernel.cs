@@ -4,88 +4,88 @@ using System.Text;
 using Sys = Cosmos.System;
 using Cosmos.HAL.BlockDevice;
 using testOS.FileSystem;
-
-using Cosmos.System;
-using Cosmos.HAL.BlockDevice;
-using System.Text;
-using testOS.FileSystem;
-
 namespace testOS
 {
     public class Kernel : Cosmos.System.Kernel
     {
-        private BadFS badfs;
+        private BadFS2 badfs;
         private BlockDevice disk;
 
         protected override void BeforeRun()
         {
-            Console.WriteLine("[ OK ] Booted");
-            Console.WriteLine("[ ... ] Detecting disk...");
-
+            Console.WriteLine("[ OK ] Boot");
             if (BlockDevice.Devices.Count == 0)
             {
-                Console.WriteLine("[ERR] No disks found!");
+                Console.WriteLine("[ERR] no disks");
                 return;
             }
 
             disk = BlockDevice.Devices[0];
-            badfs = new BadFS(disk);
-
-            Console.WriteLine("[ OK ] Disk 0 ready");
+            badfs = new BadFS2(disk);
 
             if (badfs.Detect())
             {
-                Console.WriteLine("[ OK ] BADFS detected");
-                badfs.Mount();
+                Console.WriteLine("[ OK ] BadFS2 detected");
             }
             else
             {
-                Console.WriteLine("[ WARN ] No BADFS signature");
-                Console.WriteLine("Type 'format' to create BADFS.");
+                Console.WriteLine("[ WARN ] No BadFS2. Type 'format' to create.");
             }
         }
 
         protected override void Run()
         {
             Console.Write("GoTailsOS> ");
-            string input = Console.ReadLine();
+            string line = Console.ReadLine();
+            if (string.IsNullOrEmpty(line)) return;
 
-            switch (input)
+            var parts = line.Split(' ', 2);
+            var cmd = parts[0];
+
+            try
             {
-                case "format":
-                    Console.WriteLine("[ ... ] Formatting disk...");
-                    badfs.Format();
-                    Console.WriteLine("[ OK ] BADFS formatted");
-                    break;
+                switch (cmd)
+                {
+                    case "format":
+                        badfs.Format();
+                        Console.WriteLine("Formatted BadFS2.");
+                        break;
 
-                case "write":
-                    Console.WriteLine("Enter text to write:");
-                    string text = Console.ReadLine();
-                    badfs.WriteFile(Encoding.ASCII.GetBytes(text));
-                    Console.WriteLine("[ OK ] File written");
-                    break;
+                    case "ls":
+                        var list = badfs.ListFiles();
+                        if (list.Length == 0) Console.WriteLine("[empty]");
+                        else foreach (var f in list) Console.WriteLine(f);
+                        break;
 
-                case "read":
-                    try
-                    {
-                        byte[] data = badfs.ReadFile();
-                        string txt = Encoding.ASCII.GetString(data);
-                        Console.WriteLine("File contents:");
-                        Console.WriteLine(txt);
-                    }
-                    catch
-                    {
-                        Console.WriteLine("[ERR] Could not read file");
-                    }
-                    break;
+                    case "write":
+                        if (parts.Length < 2) { Console.WriteLine("usage: write name"); break; }
+                        string name = parts[1];
+                        Console.WriteLine("Enter text:");
+                        string t = Console.ReadLine();
+                        badfs.WriteFile(name, Encoding.UTF8.GetBytes(t));
+                        Console.WriteLine("OK");
+                        break;
 
-                case "check":
-                    Console.WriteLine(badfs.Detect() ? "BADFS detected" : "Not BADFS");
-                    break;
+                    case "read":
+                        if (parts.Length < 2) { Console.WriteLine("usage: read name"); break; }
+                        var data = badfs.ReadFile(parts[1]);
+                        Console.WriteLine(Encoding.UTF8.GetString(data));
+                        break;
 
-                default:
-                    Console.WriteLine("Unknown command");
-                    break;
+                    case "rm":
+                        if (parts.Length < 2) { Console.WriteLine("usage: rm name"); break; }
+                        badfs.DeleteFile(parts[1]);
+                        Console.WriteLine("deleted");
+                        break;
+
+                    default:
+                        Console.WriteLine("commands: format ls write <name> read <name> rm <name>");
+                        break;
+                }
+            }
+            catch (System.Exception ex)
+            {
+                Console.WriteLine("ERR: " + ex.Message);
             }
         }
     }
