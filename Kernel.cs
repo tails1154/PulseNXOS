@@ -60,10 +60,9 @@ namespace testOS
             if (fs.Detect()) Console.WriteLine("[ OK ] BadFS3 detected");
             else Console.WriteLine("[ WARN ] No BadFS3 present. Type 'format' to create.");
         }
-
         protected override void Run()
         {
-            Console.Write("GoTailsOS> ");
+            Console.Write($"GoTailsOS: {currentDir}> ");
             var line = Console.ReadLine();
             if (string.IsNullOrWhiteSpace(line)) return;
 
@@ -91,8 +90,9 @@ namespace testOS
                             Console.WriteLine("ERR: no disk / filesystem available");
                             break;
                         }
-                        if (arg == null) { Console.WriteLine("usage: mkdir /a/b"); break; }
-                        fs.CreateDirectory(arg);
+                        if (arg == null) { Console.WriteLine("usage: mkdir <dir>"); break; }
+
+                        fs.CreateDirectory(ResolvePath(arg));
                         Console.WriteLine("ok");
                         break;
 
@@ -102,7 +102,8 @@ namespace testOS
                             Console.WriteLine("ERR: no disk / filesystem available");
                             break;
                         }
-                        var target = arg ?? "/";
+                        var target = arg != null ? ResolvePath(arg) : currentDir;
+
                         try
                         {
                             var listing = fs.ListDirectory(target);
@@ -121,10 +122,13 @@ namespace testOS
                             Console.WriteLine("ERR: no disk / filesystem available");
                             break;
                         }
-                        if (arg == null) { Console.WriteLine("usage: write /dir/file.txt"); break; }
+                        if (arg == null) { Console.WriteLine("usage: write <file>"); break; }
+
+                        var writePath = ResolvePath(arg);
+
                         Console.WriteLine("Enter text:");
                         var t = Console.ReadLine() ?? "";
-                        fs.WriteFile(arg, Encoding.UTF8.GetBytes(t));
+                        fs.WriteFile(writePath, Encoding.UTF8.GetBytes(t));
                         Console.WriteLine("ok");
                         break;
 
@@ -134,10 +138,12 @@ namespace testOS
                             Console.WriteLine("ERR: no disk / filesystem available");
                             break;
                         }
-                        if (arg == null) { Console.WriteLine("usage: read /dir/file.txt"); break; }
+                        if (arg == null) { Console.WriteLine("usage: read <file>"); break; }
+
                         try
                         {
-                            var data = fs.ReadFile(arg);
+                            var rp = ResolvePath(arg);
+                            var data = fs.ReadFile(rp);
                             Console.WriteLine(Encoding.UTF8.GetString(data));
                         }
                         catch (Exception ex)
@@ -153,8 +159,9 @@ namespace testOS
                             Console.WriteLine("ERR: no disk / filesystem available");
                             break;
                         }
-                        if (arg == null) { Console.WriteLine("usage: rm /path"); break; }
-                        fs.Delete(arg);
+                        if (arg == null) { Console.WriteLine("usage: rm <path>"); break; }
+
+                        fs.Delete(ResolvePath(arg));
                         Console.WriteLine("ok");
                         break;
 
@@ -164,26 +171,25 @@ namespace testOS
                             Console.WriteLine("ERR: no disk / filesystem available");
                             break;
                         }
-                        if (arg == null) { Console.WriteLine("usage: cd /path"); break; }
+                        if (arg == null) { Console.WriteLine("usage: cd <dir>"); break; }
 
                         try
                         {
                             var path = ResolvePath(arg);
-                            int idx = fs.ResolvePathPublic(path); // we'll expose this
+                            int idx = fs.ResolvePathPublic(path);
+
                             if (idx < 0)
                             {
                                 Console.WriteLine("ERR: not found");
                                 break;
                             }
-
-                            // Ensure it's a directory
                             if (!fs.IsDirectory(idx))
                             {
                                 Console.WriteLine("ERR: not a directory");
                                 break;
                             }
 
-                            currentDir = path; // success!
+                            currentDir = path;
                         }
                         catch (Exception ex)
                         {
@@ -196,15 +202,15 @@ namespace testOS
                         break;
 
                     default:
-                        Console.WriteLine("commands: format mkdir ls write read rm rmdir");
+                        Console.WriteLine("commands: format mkdir ls write read rm rmdir cd pwd");
                         break;
                 }
             }
             catch (Exception ex)
             {
-                // catch any unexpected exception and print message
                 Console.WriteLine("ERR: " + ex.Message);
             }
         }
+
     }
 }
